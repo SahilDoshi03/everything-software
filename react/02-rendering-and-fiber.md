@@ -1,34 +1,34 @@
 # 02 · Rendering & Fiber Internals
 
-How React turns a state change into minimal DOM updates, why Fiber replaced the legacy Stack Reconciler, how double buffering avoids torn UI, and how Hooks are stored right inside Fiber nodes as a linked list.
+How React turns a state change into minimal DOM updates, why Fiber replaced the legacy Stack Reconciler, how double buffering and priority lanes keep the UI responsive without tearing, and how Hooks live inside Fiber nodes as a linked list.
 
 ---
 
 ## How React Diffs & Applies Updates (Step by Step)
 
-When state changes in a component, React does **not** touch the real DOM right away and does **not** blindly re-render and replace the entire DOM from `<App />` down. It runs these steps:
+When state changes in a component, React does **not** touch the real DOM immediately and does **not** rebuild the entire DOM from `<App />` down. It executes:
 
 ### Step 1: Create the New React Element Tree
 
 React calls the updated component function again, producing a brand-new tree of lightweight **React Element** objects in memory.
 
-### Step 2: Compare New Elements vs. Old Fiber Nodes — O(n³) → O(n)
+### Step 2: Diff New Elements vs. Old Fiber Nodes — O(n³) → O(n)
 
-General tree edit-distance diffing takes **O(n³)** time (for 1,000 nodes, that's ~1 billion comparisons — an instant main-thread freeze past the 16.6 ms 60fps frame budget). React cuts this down to **O(n)** by walking the new React Element tree alongside the existing **Fiber tree** (which holds previous state, props, and references to real DOM nodes) and checking each node in a strict order:
+General tree edit-distance diffing takes **O(n³)** time — for 1,000 nodes that's roughly **1 billion comparisons**, blowing past the **16.6 ms** budget of a 60fps frame. React achieves **O(n)** linear reconciliation by walking the new React Element tree level-by-level alongside the existing **Fiber tree** (which holds previous state, props, and real DOM references) and checking three rules in strict order:
 
-1. **Check the `key` (matching in lists & siblings):**
-   When diffing siblings in an array, React uses the `key` prop to match a new React Element to its corresponding old Fiber node across renders. If the `key` changed, React tears down the old Fiber node, destroys its real DOM node and everything inside it, and mounts a fresh node.
+1. **Check the `key` (matching siblings in lists):**
+   React uses `key` to match each new React Element in an array to its previous Fiber node. If the `key` changed, React tears down the old Fiber node and DOM subtree and mounts a fresh node.
 2. **Check the `type` (same vs. different element type):**
-   Once matched by `key` (or position), React compares the new element's `type` against the old Fiber's `type`. If the type changed — for example, `<div><Counter /></div>` becomes `<section><Counter /></section>`, or `<UserPanel />` becomes `<AdminPanel />` — React **stops diffing that subtree immediately**. It tears down the old Fiber node and destroys its real DOM node and everything inside it (wiping out state and running cleanups), then mounts a brand-new `<section>` and `<Counter />` from scratch.
+   Once matched by `key` (or position), React compares `newElement.type` against `oldFiber.type`. If the type changed — e.g., `<div><Counter /></div>` becomes `<section><Counter /></section>`, or `<UserPanel />` becomes `<AdminPanel />` — React **stops diffing that subtree immediately**. It unmounts the old Fiber and destroys its real DOM subtree (wiping state, refs, and running cleanups), then mounts a brand-new `<section>` and `<Counter />` from scratch.
 3. **Check the `props` (same type):**
-   If both `key` and `type` match — for example, `<div className="red">` becomes `<div className="blue">` — React **reuses** the existing Fiber node and its real DOM node instead of destroying or rebuilding it. It marks only the changed attribute (`className`) for update and continues diffing the children inside one by one.
+   If both `key` and `type` match — e.g., `<div className="red">` becomes `<div className="blue">` — React **reuses** the existing Fiber node and its real DOM node. It flags only the changed attributes (`className`) for update and continues diffing children one by one.
 
 ### Step 3: Commit Only the Minimal Changes
 
-After diffing finishes, React applies only the exact list of necessary mutations to the real DOM in one synchronous batch.
+After reconciliation finishes, React applies only the flagged DOM mutations in one synchronous batch.
 
 > [!NOTE]
-> Even though React starts the reconciliation pass at the root Fiber internally, subtrees with no pending state changes or unchanged props (e.g., memoized components or children passed by reference) can bail out without re-executing component functions or touching the DOM.
+> Even though React starts the reconciliation pass at the root Fiber internally, clean subtrees with no pending state updates or unchanged props (e.g., memoized components or children passed by reference) bail out without re-executing component functions or mutating the DOM.
 
 ```mermaid
 flowchart TD
@@ -38,41 +38,36 @@ flowchart TD
     C -- Yes --> E{"Same element.type?"}
     E -- No --> D
     E -- Yes --> F["Reuse Fiber & DOM node; diff changed props"]
-    F --> G["Recurse/walk children & flag updates"]
-    G --> H["Commit Phase: batch minimal DOM mutations"]
+    F --> G["Walk children & flag minimal updates"]
+    G --> H["Commit Phase: batch real DOM mutations"]
 ```
 
 ---
 
 ## What Is React Fiber? (And Why It Replaced the Stack Reconciler)
 
-**Fiber** is React's modern reconciliation engine. Its core goal is to turn rendering from **one unbreakable block of work** into **small, pauseable, prioritizable units of work**.
+**Fiber** is React's reconciliation engine. Its core goal is to turn rendering from **one unbreakable block of work** into **small, pauseable, prioritizable units of work**.
 
-### The Problem with the Old Stack Reconciler
+### Why the Old Stack Reconciler Froze Apps
 
-JavaScript is **single-threaded** — the browser uses that same main thread to run JS (rendering, event handlers), animate the screen, and handle user input.
+JavaScript is **single-threaded**: the browser runs JS (rendering, event handlers), animations, and input handling on the same main thread.
 
-The old Stack Reconciler worked via **recursion on the JavaScript call stack**. When an update happened near the top of a large component tree, React recursively called every child below until the entire tree finished. Once recursion started:
+The legacy Stack Reconciler relied on **recursion on the JavaScript call stack**. When an update fired near the top of a large tree, React recursively called every child until the entire tree finished:
 
-- You could **not** pause it.
-- The browser's main thread was completely locked.
-- Clicks, keystrokes, and animations stalled and dropped frames.
+- Once started, recursion **could not be paused**.
+- The main thread stayed completely locked.
+- Clicks, typing, and animations dropped frames until rendering completed.
 
-### How Fiber Fixes It
+### How Fiber Solves It
 
-Fiber replaced recursion on the JS call stack with a **linked-list tree of plain JS objects called Fiber nodes**. Each Fiber node holds pointers to:
+Fiber replaced call-stack recursion with a **linked-list tree of long-lived, mutable JS objects called Fiber nodes**. Each Fiber points to:
 
-- `child` — first nested child
-- `sibling` — next peer at the same level
+- `child` — first nested child Fiber
+- `sibling` — next peer Fiber at the same level
 - `return` — parent Fiber to climb back up to
-- `alternate` — corresponding Fiber node in the previous/other tree (`current` ↔ `workInProgress`)
+- `alternate` — matching Fiber in the opposite tree (`current` ↔ `workInProgress`)
 
-Every component and DOM node in your app gets a corresponding Fiber node. Unlike ephemeral React Elements, Fiber nodes are **long-lived, mutable JavaScript objects**.
-
-Because it is a linked list, React can traverse the tree with a **simple `while` loop** instead of recursion:
-
-- After finishing each unit of work, React checks whether a higher-priority task (like a click or keystroke) is waiting.
-- If yes, it simply saves a single pointer (`workInProgress`), yields control back to the browser, and resumes right where it left off when the browser is free.
+Every component and DOM node in your app gets a corresponding Fiber node. Because the tree is a linked list, React walks it using a **plain `while` loop** instead of recursion — pausing between units whenever higher-priority work arrives, saving a single pointer (`workInProgress`), yielding to the browser, and resuming later.
 
 ---
 
@@ -80,31 +75,31 @@ Because it is a linked list, React can traverse the tree with a **simple `while`
 
 | | Before Fiber (Stack Reconciler) | With Fiber |
 | --- | --- | --- |
-| **Data Structure** | Implicit JS call stack via recursion directly over VDOM React Elements | Explicit linked-list tree of Fiber nodes (`child`, `sibling`, `return`) |
-| **Interruptible?** | No — must run to completion once started | Yes — iterative `while` loop can yield between Fiber units |
+| **Data Structure** | Implicit JS call stack recursing over React Elements | Explicit linked-list tree of Fiber nodes (`child`, `sibling`, `return`) |
+| **Interruptible?** | No — must run to completion | Yes — iterative `while` loop yields between Fiber units |
 | **Work Step** | Recurse straight into children and mutate inline | Compare Fiber vs. React Element, flag changes, step to next pointer |
 
-### Step-by-Step Fiber Walk
+### Depth-First Fiber Walk
 
-1. Start at the top of the old Fiber tree and compare it against the top React Element.
-2. If **`type` and `key` match**, reuse the same Fiber node. Otherwise, create a new Fiber from scratch.
-3. Compare **`props`**, note which attributes changed, and mark them for updating during the Commit Phase.
-4. Check children and rewire linked-list pointers if children were added or deleted.
-5. Move to the next unit of work in **depth-first** order:
-   - If there is a **`child`**, move to `fiber.child`.
-   - Else if there is a **`sibling`**, move to `fiber.sibling`.
-   - Else climb back up to the parent via **`fiber.return`** (and check its sibling).
+1. Start at the top Fiber node and compare it with the top React Element.
+2. If **`type` and `key` match**, reuse the existing Fiber. Otherwise, allocate a new Fiber from scratch.
+3. Compare **`props`** and flag changed attributes for the Commit Phase.
+4. Reconcile children and rewire linked-list pointers if nodes were added or removed.
+5. Advance depth-first to the next unit of work:
+   - If **`fiber.child`** exists → move to `fiber.child`.
+   - Else if **`fiber.sibling`** exists → move to `fiber.sibling`.
+   - Else → climb up via **`fiber.return`** and check its sibling until reaching the root.
 
 ---
 
 ## Double Buffering: Two Fiber Trees & Interruptible Rendering
 
-React maintains **two** Fiber trees at all times:
+React keeps **two** Fiber trees in memory:
 
-1. **`current` tree** — represents what is currently rendered on the user's screen.
-2. **`workInProgress` tree** — a draft tree actively being built and diffed off-screen in the background.
+1. **`current` tree** — mirrors what is currently visible on the user's screen.
+2. **`workInProgress` tree** — a draft tree built and diffed off-screen in the background.
 
-Interruptible rendering splits work into **two phases**:
+Work splits into **two distinct phases**:
 
 ```mermaid
 flowchart LR
@@ -121,24 +116,54 @@ flowchart LR
 
 | Phase | Interruptible? | Touches Real DOM? | What Happens |
 | --- | --- | --- | --- |
-| **1. Render Phase (Reconciliation)** | Yes — can pause, resume, prioritize, or abort | **No** | Builds the `workInProgress` tree, diffs old vs. new, flags what changed. |
-| **2. Commit Phase** | **No** (synchronous & atomic) | **Yes** | Walks flagged Fibers, applies all DOM mutations, swaps `current = workInProgress`, and runs `useLayoutEffect`. |
+| **1. Render Phase (Reconciliation)** | Yes — pause, resume, prioritize, or abort | **No** | Builds `workInProgress`, diffs old vs. new, flags changes. |
+| **2. Commit Phase** | **No** (synchronous & atomic) | **Yes** | Walks flagged Fibers, flushes all DOM mutations, swaps `root.current = workInProgress`, runs `useLayoutEffect`. |
 
-Because DOM updates only happen in the atomic Commit Phase, the user never sees a half-finished or "torn" UI — even if the Render Phase gets interrupted ten times.
+Because real DOM mutations only happen in the atomic Commit Phase, users **never see a half-rendered ("torn") UI**, even if the Render Phase is interrupted repeatedly.
+
+---
+
+## Priority Lanes & ~5ms Time Slicing
+
+Not all updates deserve the same urgency. React assigns every update a **Lane** (a 31-bit bitmask representing priority levels):
+
+| Priority Tier | Example Triggers | Scheduling Behavior |
+| --- | --- | --- |
+| **Sync / Discrete (`SyncLane`)** | Clicks, keystrokes, `flushSync`, form submit | Runs urgently; preempts background work immediately |
+| **Continuous (`InputContinuousLane`)** | Scroll, mousemove, drag | High priority to keep interaction smooth |
+| **Default (`DefaultLane`)** | Data fetch callbacks, timers | Normal batched priority |
+| **Transition (`TransitionLane`)** | `startTransition`, `useTransition`, `useDeferredValue` | Low priority, interruptible, abortable if superseded |
+| **Idle (`IdleLane`)** | Offscreen/deferred background work | Runs only when the main thread is idle |
+
+### The Cooperative Work Loop
+
+During concurrent renders, React processes one Fiber unit at a time and checks `shouldYieldToHost()` between units. React's Scheduler defaults to a **~5 ms time slice** so the browser always retains headroom inside a 16.6 ms (60fps) frame to paint and handle input:
+
+```js
+function workLoopConcurrent() {
+  // Yield back to the browser once the ~5ms slice is up or urgent input arrives
+  while (workInProgress !== null && !shouldYieldToHost()) {
+    performUnitOfWork(workInProgress);
+  }
+}
+```
+
+If a user clicks or types during a slow `TransitionLane` render, React pauses the transition, handles the urgent `SyncLane` update and paints it first, then resumes — or discards and restarts — the stale `workInProgress` work.
+
+> [!TIP]
+> Bitmask lanes let React check, merge, and subset pending work with cheap bitwise ops (`pendingLanes & renderLanes`) — allowing multiple updates of different priorities to coexist safely in the same update queue.
 
 ---
 
 ## How State Persists on Plain JS Function Components
 
-A React component is just a plain JavaScript function whose local variables disappear as soon as it returns. **State persists between renders because it lives on the long-lived Fiber nodes**, not inside the function call frame.
+A React component is just a plain JavaScript function whose local variables vanish when it returns. **State persists between renders because it lives on the long-lived Fiber nodes**, not inside the function call frame.
 
 ---
 
 ## How Hooks Are Stored on Fiber Nodes
 
-Hooks are stored as **objects in a singly linked list** on the component's Fiber node, strictly in the **exact order they are called** (which is why you cannot call Hooks conditionally or inside loops!).
-
-Consider this component:
+On every **function component Fiber**, Hooks are stored as a **singly linked list of Hook objects** in the **exact order they are called**.
 
 ```tsx
 function Profile() {
@@ -150,19 +175,17 @@ function Profile() {
 }
 ```
 
-The **function component Fiber node** (`type: Profile`) has a `memoizedState` field pointing to the **first Hook object**:
+The function component Fiber (`type: Profile`) holds a `memoizedState` pointer to the first Hook object (host DOM Fibers like `type: "h1"` do not store Hooks):
 
 ```js
 const fiber = {
   key: null,
-  type: Profile,                 // Function component Fiber (host DOM fibers like 'h1' don't hold Hooks)
+  type: Profile,
   memoizedProps: { /* ... */ },
-  memoizedState: hook1,          // <-- Pointer to the head of the Hooks linked list
+  memoizedState: hook1, // Head of the Hooks linked list
   // ...child, sibling, return, alternate...
 };
 ```
-
-Each Hook object points to the next Hook object via `next`:
 
 ```text
 fiber.memoizedState ──► Hook 1 (useState "Asha")
@@ -171,18 +194,15 @@ fiber.memoizedState ──► Hook 1 (useState "Asha")
                                                           └── .next ──► null
 ```
 
-> [!NOTE]
-> Host DOM Fiber nodes (like `type: "h1"`) have `memoizedState: null` — Hooks only live on **function component** Fibers. (The card note used `'h1'` as an illustrative Fiber shape, so keep that distinction in mind.)
-
 ---
 
 ## The Hook Object & How Its Fields Work
 
-Every Hook node in the linked list shares the same base object shape:
+Every node in the Hooks linked list shares the same structure:
 
 ```js
 {
-  memoizedState: ...,  // <-- Only the CONTENTS of this field change per hook type
+  memoizedState: ..., // Only the CONTENTS of this field change per Hook type
   baseState: ...,
   baseQueue: ...,
   queue: ...,
@@ -192,15 +212,15 @@ Every Hook node in the linked list shares the same base object shape:
 
 | Field | Purpose |
 | --- | --- |
-| **`memoizedState`** | Stores the hook's current value (e.g., current state for `useState`), or a pointer to another object when a hook needs richer metadata (e.g., an **Effect object** for `useEffect`). |
-| **`baseState`** | Holds the state value right before the first skipped (low-priority) update in `hook.baseQueue`. |
-| **`baseQueue`** | Holds skipped/pending updates so React can replay them consistently. On every render, queued updates are merged into `baseQueue`: React walks start → end to run and render high-priority updates immediately while keeping the skipped updates intact, then re-runs from start → end with all updates in order to produce the final consistent state. |
-| **`queue`** | A circular linked list of pending state updates — all updates dispatched via `setState()` / `dispatch()` first go here. |
-| **`next`** | Pointer to the next Hook object called inside this component (or `null` for the last Hook). |
+| **`memoizedState`** | Current value for the Hook (e.g., current state for `useState`), or a pointer to an auxiliary object (e.g., an **Effect object** for `useEffect`). |
+| **`baseState`** | The state value right before the first skipped (low-priority) update in `baseQueue`. |
+| **`baseQueue`** | Holds skipped/pending updates so React can replay them consistently. On each render, incoming updates from `queue` merge into `baseQueue`: React walks start → end executing high-priority updates immediately while preserving skipped updates, then rebases subsequent passes in order to guarantee the exact final state. |
+| **`queue`** | A circular linked list where new updates dispatched by `setState()` / `dispatch()` arrive first. |
+| **`next`** | Pointer to the next Hook object called in this component (`null` for the last Hook). |
 
 > [!WARNING]
-> Because React identifies each Hook **purely by its position in this linked list** (not by name), calling a Hook inside an `if` branch, early `return`, or loop shifts the `next` chain on subsequent renders and breaks state alignment.
+> React matches Hooks **strictly by call order (linked-list position)**, never by variable name. Calling a Hook conditionally, after an early return, or inside a loop shifts the `.next` chain and corrupts state alignment.
 
 ---
 
-Previous: [01 · React Fundamentals](./01-fundamentals.md) · Next: [03 · Hooks Reference](./03-hooks-reference.md)
+Previous: [01 · Fundamentals](./01-fundamentals.md) · Next: [03 · Hooks Reference](./03-hooks-reference.md)

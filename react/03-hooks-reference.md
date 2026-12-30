@@ -1,35 +1,65 @@
 # 03 · React Hooks Reference
 
-A concise, engineer-focused reference for every Hook covered so far — grouped by mental model: state & refs, memoization, effects & external stores, context & utilities, concurrent rendering, and React 19 Actions.
+A complete reference for React's built-in Hooks — grouped by purpose: state, effects & external stores, refs, memoization, context, utilities, concurrent rendering, and React 19 Actions.
 
 > For how Hooks are stored internally on Fiber nodes as a linked list (`memoizedState`, `baseState`, `baseQueue`, `queue`, `next`), see [02 · Rendering & Fiber Internals](./02-rendering-and-fiber.md#how-hooks-are-stored-on-fiber-nodes).
 
 ---
 
-## State & Refs
+## State
+
+### `useState`
+
+Declares a state variable scoped to a component instance.
+
+```ts
+const [state, setState] = useState(initialStateOrFn);
+```
+
+Key mechanics every React engineer should know:
+
+1. **State is a snapshot per render:** Calling `setCount(count + 1)` three times in one click handler reads the **same** `count` snapshot (`0`) all three times → result is `1`, not `3`.
+2. **Use functional updaters when deriving from previous state:**
+   ```ts
+   setCount((prev) => prev + 1);
+   setCount((prev) => prev + 1);
+   setCount((prev) => prev + 1); // Result: 3
+   ```
+3. **Automatic batching (React 18+):** Multiple `setState` calls inside event handlers, `setTimeout`, Promises, and native event listeners are batched into a single re-render.
+4. **Lazy initialization:** Pass a function reference (don't call it!) when initial state is expensive:
+   ```ts
+   // BAD — runs parseBigJson() on EVERY render
+   const [data, setData] = useState(parseBigJson());
+
+   // GOOD — React calls it only once on initial mount
+   const [data, setData] = useState(() => parseBigJson());
+   ```
+5. **Bails out on identical values:** React compares old vs. new state with `Object.is` — always return a new object/array reference rather than mutating in place.
+
+---
 
 ### `useReducer`
 
-Similar to a reducer in Redux and serves the same purpose: centralizing complex or related state transitions in one place.
+Similar to a reducer in Redux: centralizes multiple or complex related state transitions in one pure function.
 
 ```ts
 const [state, dispatch] = useReducer(reducer, initialArg, init?);
 ```
 
-- **`state`** — the current state.
-- **`dispatch`** — takes an object (called an *action*) and invokes `reducer`.
+- **`state`** — current state.
+- **`dispatch`** — accepts an action object and calls `reducer`.
 - **`reducer`** — pure function `(state, action) => newState`.
-- **`init`** *(optional)* — initializer function that takes `initialArg` and returns the initial state (useful for lazy/expensive initial state computation).
+- **`init`** *(optional)* — initializer taking `initialArg` and returning initial state.
 
 ```tsx
 import { useReducer } from "react";
 
 const reducer = (state: number, action: { type: "increment" }) => {
-  return state + 1; // Returns new state
+  return state + 1;
 };
 
 export default function Counter() {
-  const [count, dispatch] = useReducer(reducer, 0); // Initial state = 0
+  const [count, dispatch] = useReducer(reducer, 0);
 
   return (
     <>
@@ -40,29 +70,130 @@ export default function Counter() {
 }
 ```
 
+> [!TIP]
+> Reach for `useReducer` when next state depends on previous state across several fields, when multiple event handlers mutate the same state machine, or when you want to test transition logic as a pure function outside React.
+
 ---
+
+## Effects & External Stores
+
+### `useEffect`
+
+Synchronizes a React component with an **external system** (network subscriptions, timers, DOM listeners, browser APIs, analytics) *after* the browser paints.
+
+```ts
+useEffect(() => {
+  const controller = new AbortController();
+  fetchUser(userId, controller.signal).then(setUser);
+
+  // Cleanup runs before the next effect execution AND on unmount
+  return () => controller.abort();
+}, [userId]); // Dependency array
+```
+
+#### Dependency Array Modes
+
+| Dependency Argument | When the Effect Runs |
+| --- | --- |
+| `[a, b]` | On mount, and whenever `a` or `b` changes (`Object.is`) |
+| `[]` | Once after initial mount (cleanup runs on unmount) |
+| *(omitted)* | After **every** render (usually a bug — avoid unless intentional) |
+
+#### Common Pitfalls
+
+- **Stale closures:** Omitting a reactive value read inside the effect causes it to keep seeing the value from an older render. Always declare every reactive value used inside (or use functional updaters like `setCount((c) => c + 1)`).
+- **Missing cleanup:** Always clear `setInterval` / `setTimeout`, remove event listeners, close WebSockets, and abort stale `fetch` calls to prevent memory leaks and race conditions.
+- **When *NOT* to use `useEffect`:**
+  - Deriving state from props/state → compute inline during render (or `useMemo` if expensive).
+  - Handling user interactions → put logic directly in the event handler.
+  - Resetting state when a prop changes → pass a `key` to the child (`<Profile key={userId} />`).
+
+---
+
+### `useLayoutEffect`
+
+Identical signature to `useEffect`, except it fires **synchronously after DOM mutations and before the browser paints**.
+
+- Used for **measuring DOM layout** (e.g., tooltip width/bounds) or repositioning elements before a visual flicker occurs.
+
+> [!WARNING]
+> Because `useLayoutEffect` blocks painting, prefer `useEffect` by default and use `useLayoutEffect` only when synchronous measurement or flicker prevention requires it.
+
+---
+
+### `useSyncExternalStore`
+
+Safely subscribes a React component to an external (non-React) mutable store without tearing during concurrent renders. Most apps don't call it directly — libraries like Redux and Zustand use it under the hood.
+
+```ts
+const snapshot = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot?);
+```
+
+- **`subscribe(listener)`** — registers `listener` (e.g., in a `Set`) and returns an unsubscribe cleanup function. Invoke all listeners whenever external state updates.
+- **`getSnapshot()`** — returns the current store snapshot on the client.
+- **`getServerSnapshot()`** *(required for SSR)* — returns the initial snapshot during server rendering and hydration.
+
+```ts
+type Todo = { id: number; todo: string };
+
+let todos: Todo[] = [];
+const listeners = new Set<() => void>();
+
+export const getTodos = () => todos;
+
+export const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+};
+
+export const addTodo = (todo: string) => {
+  todos = [...todos, { id: Date.now(), todo }];
+  listeners.forEach((listener) => listener());
+};
+```
+
+> [!WARNING]
+> `getSnapshot` must return a **cached/immutable** value while the store is unchanged. Returning a brand-new object/array on every call causes an infinite re-render loop.
+
+---
+
+## Refs
 
 ### `useRef`
 
-Stores a **mutable** value that **persists across renders** without triggering a re-render when updated.
+Holds a **mutable** value that **persists across renders** without triggering a re-render when changed.
 
-- Returns a plain object with a single property: `{ current: initialValue }`.
-- When you pass a ref to a JSX element (`<input ref={inputRef} />`), React automatically sets `inputRef.current` to the underlying DOM node on mount (and back to `null` on unmount).
+- Returns `{ current: initialValue }`.
+- Passing a ref to a JSX element (`<input ref={inputRef} />`) lets React automatically populate `inputRef.current` with that DOM node on mount (and reset it to `null` on unmount).
 
 ```tsx
 const inputRef = useRef<HTMLInputElement>(null);
-// Focus without causing a re-render:
-inputRef.current?.focus();
+inputRef.current?.focus(); // Imperative focus without re-rendering
+```
+
+### Callback Refs
+
+Instead of `{ current }`, you can pass a **function** as `ref` — React calls it when the DOM node attaches (and in React 19, you can return a cleanup function directly!):
+
+```tsx
+<div
+  ref={(node) => {
+    if (!node) return;
+    const observer = new ResizeObserver(handleResize);
+    observer.observe(node);
+    return () => observer.disconnect(); // React 19 cleanup function!
+  }}
+/>
 ```
 
 > [!TIP]
-> Use `useState` for values that should update the UI when changed. Use `useRef` for DOM node handles, timer IDs, or previous values that persist across renders without re-rendering.
+> Use `useState` when a change should update the screen. Use `useRef` for DOM handles, timer IDs, or mutable instance values that shouldn't trigger re-renders.
 
 ---
 
 ### `useImperativeHandle`
 
-Customizes the ref handle exposed from a child component to its parent so the parent only receives specific methods or values instead of full access to the underlying DOM node. (Technically, you can expose any custom object from child to parent.)
+Restricts or customizes what a child component exposes to a parent's `ref` — exposing only chosen methods instead of the raw DOM node (or exposing any custom imperative handle).
 
 ```tsx
 import { useImperativeHandle, useRef, type Ref } from "react";
@@ -87,10 +218,8 @@ const MyComp = ({ inputRef }: MyCompProps) => {
 };
 ```
 
-Here, `inputRef` in the parent only gets access to `focus()`, not the full `HTMLInputElement`.
-
 > [!NOTE]
-> **React 19 vs. React 18:** Passing `ref` directly as a regular prop (as above) works in **React 19+**. In React 18 and earlier, wrap the child component in `forwardRef((props, ref) => ...)`.
+> **React 19 vs. React 18:** React 19 lets function components accept `ref` directly as a regular prop (as above). In React 18 and earlier, wrap the component with **`forwardRef((props, ref) => ...)`**.
 
 ---
 
@@ -98,80 +227,27 @@ Here, `inputRef` in the parent only gets access to `focus()`, not the full `HTML
 
 ### `useMemo`
 
-Caches the **return value** of a calculation function between re-renders.
+Caches the **return value** of a zero-argument calculation function between re-renders until a dependency changes.
 
 ```ts
 const cachedValue = useMemo(fn, [dependencies]);
 ```
 
-- `fn` takes **no parameters** and computes and returns the value to cache.
-- React recomputes `fn()` only when a value in `[dependencies]` changes (compared via `Object.is`).
-
----
-
 ### `useCallback`
 
-Caches a **function reference** between re-renders.
+Caches a **function reference** between re-renders so JavaScript doesn't allocate a new function identity on every render.
 
 ```ts
 const cachedFn = useCallback(fn, [dependencies]);
 ```
 
-Because JavaScript creates a brand-new function reference on every render, `useCallback` preserves referential equality — useful when passing callbacks to `React.memo` children or listing them in Hook dependency arrays.
-
 | Hook | What It Caches | Typical Use |
 | --- | --- | --- |
-| `useMemo(fn, deps)` | **Result** (return value) of calling `fn()` | Skipping expensive derived calculations; keeping computed objects/arrays referentially stable |
-| `useCallback(fn, deps)` | **Function reference** `fn` itself | Preventing unnecessary re-renders of memoized children or effect re-runs caused by new function identity |
+| `useMemo(fn, deps)` | **Result** (return value) of `fn()` | Expensive derived calculations; stable object/array props |
+| `useCallback(fn, deps)` | **Function reference** `fn` itself | Stable callbacks for `React.memo` children or Hook dependency arrays |
 
----
-
-## Effects & External Stores
-
-### `useLayoutEffect`
-
-Identical signature to `useEffect`, except it runs **synchronously after DOM mutations and before the browser paints the screen**.
-
-- Primarily used for **measuring layout** (e.g., tooltip width/position) or applying immediate visual adjustments before the user sees a flicker.
-
-> [!WARNING]
-> Because `useLayoutEffect` blocks browser paint, prefer `useEffect` by default and reach for `useLayoutEffect` only when visual flicker or synchronous DOM measurement requires it.
-
----
-
-### `useSyncExternalStore`
-
-Subscribes a React component to an external (non-React) mutable store safely — preventing tearing during concurrent rendering. Most app developers won't call this directly; libraries like Redux use it under the hood.
-
-```ts
-const snapshot = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot?);
-```
-
-- **`subscribe(listener)`** — registers a callback listener (e.g., in a `Set`) and returns an unsubscribe cleanup function. Whenever external state changes, invoke every listener so React re-renders subscribers.
-- **`getSnapshot()`** — returns the current store value (snapshot) on the client.
-- **`getServerSnapshot()`** *(optional, required for SSR)* — returns the initial snapshot when rendered on the server (and during hydration).
-
-```ts
-type Todo = { id: number; todo: string };
-
-let todos: Todo[] = [];
-const listeners = new Set<() => void>();
-
-export const getTodos = () => todos;
-
-export const subscribe = (listener: () => void) => {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-};
-
-export const addTodo = (todo: string) => {
-  todos = [...todos, { id: Date.now(), todo }];
-  listeners.forEach((listener) => listener());
-};
-```
-
-> [!WARNING]
-> `getSnapshot` must return a **cached/immutable** value when the underlying store hasn't changed (don't allocate a fresh object/array inside `getSnapshot` on every call, or React will loop infinitely).
+> [!TIP]
+> Remember: `useCallback(fn, deps)` is equivalent to `useMemo(() => fn, deps)`. See [04 · Performance & Patterns](./04-performance-and-patterns.md) for when memoization helps vs. hurts.
 
 ---
 
@@ -179,13 +255,13 @@ export const addTodo = (todo: string) => {
 
 ### Context (`createContext` + `useContext`)
 
-Share state across a component tree without prop drilling in 3 steps:
+Share state across a subtree without prop drilling:
 
 1. **Create** the Context:
    ```ts
    const UserContext = createContext<User | null>(null);
    ```
-2. **Provide** a value to descendants that need it:
+2. **Provide** a value:
    ```tsx
    // React 19+
    <UserContext value={user}>
@@ -197,7 +273,7 @@ Share state across a component tree without prop drilling in 3 steps:
      <Profile />
    </UserContext.Provider>
    ```
-3. **Consume** the Context (preferably wrapped in a custom hook that handles the `null` case):
+3. **Consume** (ideally wrapped in a custom hook that guards against `null`):
    ```ts
    export function useUser() {
      const user = useContext(UserContext);
@@ -206,14 +282,14 @@ Share state across a component tree without prop drilling in 3 steps:
    }
    ```
 
-> [!TIP]
-> In React 19+, you can also read Context with the [`use()` API](./04-modern-apis-and-react-dom.md#the-use-api) — unlike `useContext`, `use()` can even be called conditionally.
+> [!WARNING]
+> Every consumer of a Context re-renders whenever the provider's `value` reference changes (`Object.is`). Memoize object values with `useMemo` or split fast-changing state from stable state/dispatch contexts. In React 19+, you can also read Context conditionally with [`use()`](./05-ssr-modern-apis-and-react-dom.md#the-use-api).
 
 ---
 
 ### `useId`
 
-Generates unique, stable IDs suitable for accessibility attributes (and SSR hydration-safe).
+Generates unique, SSR-hydration-safe IDs for accessibility attributes (`aria-describedby`, `htmlFor`/`id`).
 
 ```tsx
 const passwordHintId = useId();
@@ -226,59 +302,55 @@ return (
 );
 ```
 
+> [!NOTE]
+> Do **not** use `useId()` to generate `key` props in lists — keys should come from your data IDs.
+
 ---
 
 ### `useDebugValue`
 
-Adds a readable label to custom hooks inside **React DevTools** (*Components → Hooks*).
+Displays a readable label next to a custom hook in **React DevTools** (*Components → Hooks*).
 
 ```ts
 useDebugValue(value, format?);
 ```
 
-- **`value`** — the raw value to inspect (or pass to `format`).
-- **`format`** *(optional)* — a formatting function that runs **only when React DevTools is open**, so expensive formatting has zero performance cost during normal usage.
-
-The raw `value` — or the return value of `format(value)` if provided — is displayed next to the custom hook in React DevTools.
+- The optional `format(value)` function runs **only when React DevTools is open**, avoiding runtime overhead in normal sessions.
 
 ---
 
 ## Concurrent Rendering
 
-### `useTransition`
+### `useTransition` & `startTransition`
 
-Marks state updates as non-blocking, interruptible **transitions** so background rendering doesn't freeze urgent UI updates like typing or clicking.
+Marks state updates as non-blocking, interruptible **transitions** so heavy UI updates never freeze urgent interactions like typing or clicking.
 
 ```ts
 const [isPending, startTransition] = useTransition();
 ```
 
-- Wrap lower-priority state updates inside `startTransition(() => { ... })`.
-- Everything outside `startTransition` runs at urgent priority immediately.
-- `isPending` is `true` while the transition is still rendering in the background.
+- Wrap lower-priority state updates in `startTransition(() => { ... })` (React 19 also supports `async` functions inside `startTransition`).
+- Updates outside `startTransition` execute urgently as usual.
+- `isPending` is `true` while the transition is still pending.
+- Need a transition outside a React component? Import standalone `startTransition` directly from `"react"` (no `isPending` flag).
 
 ---
 
 ### `useDeferredValue`
 
-Delays updating a derived/non-urgent value to keep the UI responsive during rapid changes (e.g., typing into a filter/search input).
+Defers updating a non-urgent value so urgent updates (like typing into a search box) stay snappy.
 
 ```ts
 const deferredValue = useDeferredValue(value);
 ```
 
-When state changes, two passes happen:
+When `value` changes, React runs two passes:
 
-1. **Immediate (urgent) re-render** with the new `value` (so the `<input>` updates instantaneously), while `deferredValue` still holds the **previous stale value**.
-2. **Background (interruptible) re-render** with the new `deferredValue` after urgent updates finish. If the user types again mid-render, React interrupts and restarts with the latest value.
-
-Example — filtering a large list based on search input:
-
-- Typing updates the input immediately while the list stays responsive using the previous `deferredValue`.
-- Then React renders the updated list in the background as an interruptible render.
+1. **Urgent render** with the new `value` (updating the `<input>` immediately) while `deferredValue` keeps the previous stale value.
+2. **Interruptible background render** with the new `deferredValue` after urgent work finishes.
 
 > [!NOTE]
-> To actually skip re-rendering the heavy child during pass #1 (urgent render), wrap that child in **`React.memo`** so React sees its `deferredValue` prop hasn't changed yet and reuses the previous output.
+> Wrap the heavy child receiving `deferredValue` in **`React.memo`** so React skips re-rendering it during pass #1 (otherwise it re-renders twice unnecessarily).
 
 ---
 
@@ -286,7 +358,7 @@ Example — filtering a large list based on search input:
 
 ### `useActionState`
 
-Updates component state based on the result of an Action (including form actions and side effects).
+Updates component state based on the result of an Action (including form actions and async side effects).
 
 ```ts
 const [state, dispatchAction, isPending] = useActionState(
@@ -296,33 +368,30 @@ const [state, dispatchAction, isPending] = useActionState(
 );
 ```
 
-- **`state`** — current state (starts as `initialState`, then becomes the last value returned by `reducerAction`).
-- **`dispatchAction`** — function to invoke the action (inside `startTransition` or directly as `<form action={dispatchAction}>`). Accepts an `actionPayload` argument (e.g., `FormData` for forms).
-- **`isPending`** — `true` while `dispatchAction` is executing (i.e., the transition is pending).
-- **`reducerAction(prevState, actionPayload)`** — runs when `dispatchAction` is called and returns the next state.
+- **`state`** — current state (`initialState`, then the latest return value of `reducerAction`).
+- **`dispatchAction`** — invokes the action with an optional `actionPayload` (or `FormData` when attached to `<form action={dispatchAction}>`).
+- **`isPending`** — `true` while the action transition is running.
+- **`reducerAction(prevState, actionPayload)`** — computes and returns the next state.
 - **`permalink`** *(optional)* — URL for progressive enhancement before JS hydration finishes.
 
-Key behavior:
-
-- Multiple triggered actions are **queued** and processed sequentially.
-- When you pass `dispatchAction` directly to `<form action={dispatchAction}>`, you **don't** need to wrap it in `startTransition` manually — React automatically runs form actions inside a transition.
+Multiple triggers are **queued** in order, and passing `dispatchAction` directly to `<form action={...}>` automatically runs inside a transition without calling `startTransition` manually.
 
 ---
 
 ### `useOptimistic`
 
-Shows an **immediate optimistic UI update** while the real async update is still running in the background.
+Shows an **immediate optimistic UI update** while the real async request completes in the background.
 
 ```ts
 const [optimisticState, addOptimistic] = useOptimistic(state, updateFn);
 ```
 
-- **`optimisticState`** — starts as a copy of `state` (and mirrors `state` when no action is pending).
-- **`addOptimistic`** *(similar to `dispatch` in `useReducer`)* — accepts an optimistic payload and passes it to `updateFn` to apply a temporary optimistic state.
-- **`updateFn(currentState, optimisticValue)`** — pure function (like a reducer) that merges the temporary update into `currentState` and returns the optimistic state.
+- **`optimisticState`** — mirrors `state` when idle, and shows the optimistic result while an async transition/action is pending.
+- **`addOptimistic(payload)`** — passes a temporary payload to `updateFn`.
+- **`updateFn(currentState, optimisticValue)`** — pure reducer-like function returning the temporary optimistic state.
 
-Once the real `state` finishes updating (and the async action/transition settles), `optimisticState` automatically resets to match the authoritative `state`.
+Once the async action settles and real `state` updates (or fails), `optimisticState` automatically reconciles back to `state`.
 
 ---
 
-Previous: [02 · Rendering & Fiber Internals](./02-rendering-and-fiber.md) · Next: [04 · Modern APIs & `react-dom`](./04-modern-apis-and-react-dom.md)
+Previous: [02 · Rendering & Fiber Internals](./02-rendering-and-fiber.md) · Next: [04 · Performance & Patterns](./04-performance-and-patterns.md)
